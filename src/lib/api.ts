@@ -1,53 +1,71 @@
+import { 
+    createUserWithEmailAndPassword, 
+    signInWithEmailAndPassword, 
+    signOut,
+    updateProfile as updateFirebaseProfile
+} from 'firebase/auth';
+import { 
+    collection, 
+    doc, 
+    getDoc, 
+    getDocs, 
+    setDoc,
+    addDoc, 
+    deleteDoc, 
+    updateDoc 
+} from 'firebase/firestore';
+import { ref, uploadString, getDownloadURL } from 'firebase/storage';
+import { auth, db, storage } from './firebase';
 import type { Property, User } from '../data/mockData';
-import { MOCK_PROPERTIES, MOCK_USER } from '../data/mockData';
 
-const USERS_KEY = 'estate_hub_users';
-const PROPERTIES_KEY = 'estate_hub_properties';
 const SESSION_KEY = 'estate_hub_session';
-
-// Initialize storage with mock data if empty
-const initializeStorage = () => {
-    if (!localStorage.getItem(USERS_KEY)) {
-        localStorage.setItem(USERS_KEY, JSON.stringify([MOCK_USER]));
-    }
-    if (!localStorage.getItem(PROPERTIES_KEY)) {
-        localStorage.setItem(PROPERTIES_KEY, JSON.stringify(MOCK_PROPERTIES));
-    }
-};
-
-initializeStorage();
 
 export const AuthService = {
     register: async (userData: Omit<User, 'id' | 'wishlist' | 'cart' | 'avatar'>): Promise<User> => {
-        const users: User[] = JSON.parse(localStorage.getItem(USERS_KEY) || '[]');
-        if (users.find(u => u.email === userData.email)) {
-            throw new Error('User already exists');
-        }
+        const password = 'temporaryPassword123!'; // Real apps would take a password from a registration form
+        const userCredential = await createUserWithEmailAndPassword(auth, userData.email, password);
+        const firebaseUser = userCredential.user;
+
+        const avatar = `https://api.dicebear.com/7.x/avataaars/svg?seed=${userData.name}`;
+        
+        await updateFirebaseProfile(firebaseUser, {
+            displayName: userData.name,
+            photoURL: avatar
+        });
 
         const newUser: User = {
-            ...userData,
-            avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${userData.name}`,
+            name: userData.name,
+            email: userData.email,
+            avatar,
             wishlist: [],
             cart: [],
             role: userData.role || 'user'
         };
 
-        users.push(newUser);
-        localStorage.setItem(USERS_KEY, JSON.stringify(users));
+        // Create user profile in Firestore
+        await setDoc(doc(db, 'users', firebaseUser.uid), newUser);
+        
         localStorage.setItem(SESSION_KEY, JSON.stringify(newUser));
         return newUser;
     },
 
     login: async (email: string): Promise<User> => {
-        const users: User[] = JSON.parse(localStorage.getItem(USERS_KEY) || '[]');
-        const user = users.find(u => u.email === email);
-        if (!user) throw new Error('User not found');
+        const password = 'temporaryPassword123!'; // Real apps would take a password from a login form
+        const userCredential = await signInWithEmailAndPassword(auth, email, password);
+        
+        const userDoc = await getDoc(doc(db, 'users', userCredential.user.uid));
+        
+        if (!userDoc.exists()) {
+             throw new Error('User profile not found in database');
+        }
 
+        const user = userDoc.data() as User;
         localStorage.setItem(SESSION_KEY, JSON.stringify(user));
         return user;
     },
 
-    logout: () => {
+    logout: async () => {
+        await signOut(auth);
         localStorage.removeItem(SESSION_KEY);
     },
 
@@ -56,56 +74,46 @@ export const AuthService = {
         return session ? JSON.parse(session) : null;
     },
 
-    updateUser: (user: User) => {
-        const users: User[] = JSON.parse(localStorage.getItem(USERS_KEY) || '[]');
-        const index = users.findIndex(u => u.email === user.email);
-        if (index !== -1) {
-            users[index] = user;
-            localStorage.setItem(USERS_KEY, JSON.stringify(users));
-            localStorage.setItem(SESSION_KEY, JSON.stringify(user));
-        }
+    updateUser: async (user: User) => {
+        if (!auth.currentUser) return;
+        
+        await setDoc(doc(db, 'users', auth.currentUser.uid), user, { merge: true });
+        localStorage.setItem(SESSION_KEY, JSON.stringify(user));
     }
 };
 
 export const PropertyService = {
     getAll: async (): Promise<Property[]> => {
-        return JSON.parse(localStorage.getItem(PROPERTIES_KEY) || '[]');
+        const querySnapshot = await getDocs(collection(db, 'properties'));
+        return querySnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Property));
     },
 
     getById: async (id: string): Promise<Property | null> => {
-        const properties: Property[] = JSON.parse(localStorage.getItem(PROPERTIES_KEY) || '[]');
-        return properties.find(p => p.id === id) || null;
+        const docRef = doc(db, 'properties', id);
+        const docSnap = await getDoc(docRef);
+        
+        if (docSnap.exists()) {
+            return { id: docSnap.id, ...docSnap.data() } as Property;
+        }
+        return null;
     },
 
     add: async (property: Omit<Property, 'id'>): Promise<Property> => {
-        const properties: Property[] = JSON.parse(localStorage.getItem(PROPERTIES_KEY) || '[]');
-        const newProperty = {
-            ...property,
-            id: Math.random().toString(36).substr(2, 9)
-        };
-        properties.push(newProperty);
-        localStorage.setItem(PROPERTIES_KEY, JSON.stringify(properties));
-        return newProperty;
+        const docRef = await addDoc(collection(db, 'properties'), property);
+        return { id: docRef.id, ...property } as Property;
     },
 
     delete: async (id: string): Promise<void> => {
-        const properties: Property[] = JSON.parse(localStorage.getItem(PROPERTIES_KEY) || '[]');
-        const filtered = properties.filter(p => p.id !== id);
-        localStorage.setItem(PROPERTIES_KEY, JSON.stringify(filtered));
+        await deleteDoc(doc(db, 'properties', id));
     },
 
     update: async (id: string, property: Partial<Property>): Promise<Property> => {
-        const properties: Property[] = JSON.parse(localStorage.getItem(PROPERTIES_KEY) || '[]');
-        const index = properties.findIndex(p => p.id === id);
-        if (index === -1) throw new Error('Property not found');
-
-        const updatedProperty = {
-            ...properties[index],
-            ...property
-        };
-        properties[index] = updatedProperty;
-        localStorage.setItem(PROPERTIES_KEY, JSON.stringify(properties));
-        return updatedProperty;
+        const docRef = doc(db, 'properties', id);
+        await updateDoc(docRef, property);
+        
+        // Return updated property (this implies another fetch or local merge, assuming local merge for simplicity here)
+        const updatedPropSnap = await getDoc(docRef);
+        return { id: updatedPropSnap.id, ...updatedPropSnap.data() } as Property;
     }
 };
 
@@ -113,7 +121,17 @@ export const StorageService = {
     uploadImage: async (file: File): Promise<string> => {
         return new Promise((resolve, reject) => {
             const reader = new FileReader();
-            reader.onloadend = () => resolve(reader.result as string);
+            reader.onloadend = async () => {
+                try {
+                    const base64String = reader.result as string;
+                    const storageRef = ref(storage, `images/${Date.now()}_${file.name}`);
+                    await uploadString(storageRef, base64String, 'data_url');
+                    const downloadURL = await getDownloadURL(storageRef);
+                    resolve(downloadURL);
+                } catch (error) {
+                    reject(error);
+                }
+            };
             reader.onerror = reject;
             reader.readAsDataURL(file);
         });
